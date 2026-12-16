@@ -12,6 +12,7 @@ from scipy.stats import median_abs_deviation
 
 from ._utils import clean_feature_name, to_dense_matrix
 from ._reference_normalization import (
+    _query_mask,
     apply_reference_normalization,
     fit_reference_normalization,
     reference_normalize,
@@ -366,11 +367,30 @@ def correlation_filter(
     source_layer: str | None = None,
     subset: bool = False,
     inplace: bool = True,
+    *,
+    query: str | None = None,
+    zscore_by: str | None = None,
+    random_state: int = 0,
 ) -> ad.AnnData:
     """
     Mark/drop highly correlated features, keeping highest-variance representatives.
 
     By default (``subset=False``), this only writes ``adata.var["pass_correlation"]``.
+
+    ``query`` (an ``obs.query`` string) restricts the wells used to measure
+    correlations and variances, e.g. the control wells; every well keeps the
+    selected features. ``zscore_by`` names an ``obs`` column, e.g. ``"Batch"``:
+    each feature is z-scored within each of its values before correlations are
+    computed, so plate offsets do not create correlation. All features then have
+    the same variance, so representatives are picked in a random order fixed by
+    ``random_state``. Keeping the first feature in ``var`` order instead would
+    favor features, and channels, that come first in the export.
+
+    With a ``query`` that does not use group labels (e.g. every DMSO well of
+    both genotypes) and ``zscore_by``, the selection uses no labels, so a later
+    permutation test of those labels on the selected features stays exact. A
+    layer scaled by within-group noise, or highest-variance representatives,
+    favors features that separate the groups.
     """
     target = adata if inplace else adata.copy()
     X = _matrix_from_layer(target, source_layer=source_layer)
@@ -378,8 +398,27 @@ def correlation_filter(
         target.var["pass_correlation"] = np.ones(target.n_vars, dtype=bool)
         return target
 
-    variances = np.nanvar(X, axis=0)
-    order = np.argsort(-variances)
+    rows = np.ones(target.n_obs, dtype=bool) if query is None else _query_mask(target.obs, query)
+    if query is not None and rows.sum() < 3:
+        raise ValueError(f"correlation_filter needs at least 3 wells; query selects {int(rows.sum())}.")
+    X = np.asarray(X[rows], dtype=np.float64)
+    if zscore_by is not None:
+        if zscore_by not in target.obs:
+            raise KeyError(f"Missing {zscore_by!r} in obs.")
+        labels = target.obs[zscore_by].astype(str).to_numpy()[rows]
+        for value in pd.unique(labels):
+            block = labels == value
+            if block.sum() < 2:
+                raise ValueError(f"{zscore_by}={value!r} has {int(block.sum())} well; z-scoring needs at least 2.")
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", RuntimeWarning)
+                centered = X[block] - np.nanmean(X[block], axis=0)
+                sd = np.nanstd(X[block], axis=0, ddof=1)
+            X[block] = np.divide(centered, sd, out=np.zeros_like(centered), where=sd > 0)
+        order = np.random.default_rng(random_state).permutation(X.shape[1])
+    else:
+        variances = np.nanvar(X, axis=0)
+        order = np.argsort(-variances)
 
     corr = np.corrcoef(X, rowvar=False)
     corr = np.nan_to_num(np.abs(corr), nan=0.0, posinf=1.0, neginf=1.0)

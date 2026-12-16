@@ -194,9 +194,21 @@ Mark or drop near-constant features.
 ---
 
 ### `correlation_filter`
-`cpt.pp.correlation_filter(adata, threshold=0.9, source_layer=None, subset=False, inplace=True)`
+`cpt.pp.correlation_filter(adata, threshold=0.9, source_layer=None, subset=False, inplace=True, *, query=None, zscore_by=None, random_state=0)`
 
 Mark or drop highly correlated features, keeping the representative with the highest variance.
+With `zscore_by`, each feature is z-scored within each value of that `obs` column (e.g. each plate)
+before correlations are computed, so plate offsets do not create correlation. All features then
+have the same variance, so representatives are picked in a random order fixed by `random_state`
+(keeping the first in `var` order would favor features, and channels, that come first in the export).
+A `query` that does not use group labels plus `zscore_by` gives a label-free selection, which keeps
+a later permutation test of those labels exact:
+
+```python
+cpt.pp.correlation_filter(adata, threshold=0.9, source_layer="raw",
+                          query="Treatment == 'DMSO'", zscore_by="Batch")
+features = adata.var_names[adata.var["pass_correlation"]].tolist()
+```
 
 **Parameters**
 
@@ -207,6 +219,9 @@ Mark or drop highly correlated features, keeping the representative with the hig
 | `source_layer` | `str \| None` | `None` | Layer to use for correlation calculation. |
 | `subset` | `bool` | `False` | If `True`, physically removes the features. Otherwise, only marks them in `adata.var["pass_correlation"]`. |
 | `inplace` | `bool` | `True` | Whether to update the AnnData object in place. |
+| `query` | `str \| None` | `None` | `obs.query` selecting the wells used to measure correlations and variances; all wells keep the selected features. |
+| `zscore_by` | `str \| None` | `None` | `obs` column; z-score each feature within each of its values first, then pick representatives in a random order. |
+| `random_state` | `int` | `0` | Seed of that order (used only with `zscore_by`). |
 
 **Returns**
 - `anndata.AnnData`: The filtered AnnData object.
@@ -533,13 +548,34 @@ All three require a common finite feature set (`features=`) in a normalized
 layer. Squared distances and dot products are corrected for well-sampling
 noise (trace of each group's covariance / n).
 
-`cpt.tl.group_separation(adata, *, groups, pairs, layer='normalized', features=None, n_perm=2000, random_state=0)`
+`cpt.tl.group_separation(adata, *, groups, pairs, layer='normalized', features=None, n_perm=2000, random_state=0, return_null=False)`
 
 One row per `(a, b)` pair and a `combined` row: debiased squared centroid
-distance per feature, signal-to-noise, permutation p-value (labels permuted
-within each pair), leave-one-well-out nearest-centroid accuracy, and transfer
+distance per feature, `effect_size` (its square root: the noise-corrected RMS
+difference between the centroids, in SD of well noise in a pooled-SD normalized
+layer), signal-to-noise, permutation p-value (labels permuted within each pair)
+and `n_splits`, leave-one-well-out nearest-centroid accuracy, and transfer
 accuracy (centroids trained on the other pairs). Give pairs in a consistent
 orientation, e.g. `[("WT_untreated", "MUT_untreated"), ("WT_DMSO", "MUT_DMSO")]`.
+
+`n_perm="exact"` enumerates every split of each pair's wells into groups of the
+observed sizes (up to 2,000,000 splits, e.g. 184,756 for 10 + 10 wells): p is the
+share of splits at least as extreme as the real one, so with equal group sizes
+the smallest possible p is 2 / `n_splits`. The `combined` p is then exact over
+all combinations of the pairs' splits when feasible, otherwise estimated from
+random combinations (`attrs["combined_p_method"]`). `n_perm=0` skips the test,
+e.g. for effect sizes on feature subsets. `return_null=True` also returns
+`{pair: null distances}` for plotting.
+
+Pairs on different plates, each normalized to its own reference, make the
+transfer accuracy a cross-plate replication test:
+
+```python
+groups = {f"{line}_{plate}": f"Batch == '{plate}' and line == '{line}' and Treatment == 'DMSO'"
+          for plate in ("P1", "P2") for line in ("WT", "MUT")}
+sep = cpt.tl.group_separation(adata, groups=groups, features=features, n_perm="exact",
+                              pairs=[("WT_P1", "MUT_P1"), ("WT_P2", "MUT_P2")])
+```
 
 `cpt.tl.profile_shift(adata, *, groups, axis, shift, toward=None, layer='normalized', features=None, n_boot=2000, random_state=0)`
 
@@ -604,9 +640,11 @@ emb = cpt.tl.axis_pca(adata, groups=groups, axis=("MUT_DMSO", "WT_DMSO"),
 
 `cpt.tl.feature_contrasts(adata, *, groups, contrasts, layer='normalized', features=None, variance='welch')`
 
-Per-feature tests for `{name: (a, b)}` contrasts (b − a): difference, its
-standard error, Cohen's d, t, p and BH q within each contrast, as a long
-table. `variance="welch"` uses each pair's own variances (Welch test);
+Per-feature tests for `{name: (a, b)}` contrasts (b − a): group means
+`mean_a` and `mean_b`, difference, its standard error and degrees of freedom
+`df` (95% CI: difference ± t(0.975, df) × standard error), Cohen's d, t, p and
+BH q within each contrast, as a long table. On a raw layer,
+100 × `difference` / `mean_a` is the percent change. `variance="welch"` uses each pair's own variances (Welch test);
 `variance="pooled"` pools one variance per feature over every group in
 `contrasts` (t test on the pooled df), which is far more stable with three
 wells per group in a noise-scaled layer.

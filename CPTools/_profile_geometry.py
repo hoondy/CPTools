@@ -10,7 +10,8 @@ that share a baseline group look aligned even when they are unrelated.
 """
 from __future__ import annotations
 
-from itertools import combinations
+from itertools import combinations, islice
+from math import comb
 from typing import Mapping, Sequence
 
 import anndata as ad
@@ -450,6 +451,61 @@ def _nearest_centroid_accuracy(X, train_a, train_b, test_a, test_b, leave_one_ou
     return float(np.mean(correct))
 
 
+MAX_EXACT_SPLITS = 2_000_000
+
+
+def _split_distances(X, n_a, max_splits=MAX_EXACT_SPLITS):
+    """Squared centroid distance for every split of the rows of X into n_a and len(X) - n_a wells."""
+    n = len(X)
+    total_splits = comb(n, n_a)
+    if total_splits > max_splits:
+        raise ValueError(
+            f"Exact enumeration needs {total_splits:,} splits (limit {max_splits:,}); pass an integer n_perm."
+        )
+    total = X.sum(axis=0)
+    chunk = max(1, 4_000_000 // max(X.shape[1], 1))
+    splits = combinations(range(n), n_a)
+    out = np.empty(total_splits)
+    done = 0
+    while done < total_splits:
+        block = np.array(list(islice(splits, chunk)), dtype=np.int64)
+        indicator = np.zeros((len(block), n))
+        indicator[np.arange(len(block))[:, None], block] = 1.0
+        sums = indicator @ X
+        d = sums / n_a - (total - sums) / (n - n_a)
+        out[done:done + len(block)] = np.einsum("ij,ij->i", d, d)
+        done += len(block)
+    return out
+
+
+def _at_least(values, observed):
+    """values >= observed, with a relative tolerance so the observed split itself always counts."""
+    return values >= observed - 1e-9 * max(1.0, abs(observed))
+
+
+def _sum_tail_probability(nulls, observed, max_combinations=10_000_000, rng=None, n_draws=200_000):
+    """P(sum of one independent, uniformly chosen value per null >= observed).
+
+    Exact (all combinations) when the product of the null sizes, without the
+    largest, is at most ``max_combinations``; otherwise estimated from random
+    draws. Returns (p, method).
+    """
+    order = sorted(range(len(nulls)), key=lambda i: len(nulls[i]))
+    partial = np.zeros(1)
+    for i in order[:-1]:
+        if partial.size * len(nulls[i]) > max_combinations:
+            break
+        partial = (partial[:, None] + nulls[i][None, :]).ravel()
+    else:
+        last = np.sort(nulls[order[-1]])
+        tol = 1e-9 * max(1.0, abs(observed))
+        counts = len(last) - np.searchsorted(last, observed - tol - partial, side="left")
+        return float(counts.sum() / (partial.size * len(last))), "exact"
+    rng = rng or np.random.default_rng(0)
+    draws = sum(null[rng.integers(0, len(null), n_draws)] for null in nulls)
+    return float((1 + np.sum(_at_least(draws, observed))) / (1 + n_draws)), "random draws"
+
+
 def group_separation(
     adata: ad.AnnData,
     *,
@@ -457,9 +513,10 @@ def group_separation(
     pairs: Sequence[tuple[str, str]],
     layer: str | None = "normalized",
     features: Sequence[str] | None = None,
-    n_perm: int = 2000,
+    n_perm: int | str = 2000,
     random_state: int = 0,
-) -> pd.DataFrame:
+    return_null: bool = False,
+) -> pd.DataFrame | tuple[pd.DataFrame, dict[str, np.ndarray]]:
     """Test whether paired groups have different centroids.
 
     One row per pair (a, b), plus ``combined`` when several pairs are given
@@ -469,18 +526,49 @@ def group_separation(
     - ``distance_sq_per_feature``: debiased squared centroid distance / n_features.
       In a pooled-SD normalized layer this is the mean squared standardized
       difference (0 = no separation beyond noise).
+    - ``effect_size``: its square root (negative values clipped to 0), the
+      noise-corrected RMS difference between the centroids over features, in
+      layer units (SD of well noise in a pooled-SD normalized layer).
     - ``snr``: debiased squared distance over its noise.
     - ``p_value``: one-sided permutation p-value for the squared distance.
+    - ``n_splits``: number of label assignments in the null distribution.
     - ``loo_accuracy``: leave-one-well-out nearest-centroid accuracy.
     - ``transfer_accuracy``: accuracy on this pair's wells of centroids trained
-      on the other pair(s), e.g. untreated -> DMSO; tests whether the
-      separation generalizes to wells in other plate positions/vehicles.
+      on the other pair(s), e.g. untreated -> DMSO or plate 1 -> plate 2; tests
+      whether the separation generalizes to wells in other plate positions,
+      vehicles or plates.
+
+    ``n_perm`` sets the null distribution:
+
+    - an integer: that many random relabelings, p = (1 + count) / (1 + n_perm);
+    - ``"exact"``: every split of the pair's wells into groups of the observed
+      sizes (at most ``MAX_EXACT_SPLITS``, e.g. 184,756 for 10 + 10 wells);
+      p = share of splits at least as extreme as the observed one, which is
+      itself among them. With equal group sizes a split and its mirror give the
+      same distance, so the smallest possible p is 2 / ``n_splits``. The
+      ``combined`` p is then exact over all combinations of the pairs' splits
+      when that is feasible, otherwise estimated from 200,000 random
+      combinations (``attrs["combined_p_method"]``);
+    - ``0``: no permutation test (p-values are NaN).
+
+    The permutation statistic is the squared distance in the given ``layer``.
+    When the feature set or the layer's scaling was chosen without the group
+    labels (e.g. ``correlation_filter`` with a label-free ``query`` and
+    ``zscore_by``), the test is exact.
+
+    With ``return_null=True`` also returns ``{pair: null distances}``, e.g. for
+    a histogram with the observed value marked.
 
     p-values describe technical (well-level) reproducibility on one plate,
     not generalization to other differentiations, clones or donors.
     """
     if not pairs:
         raise ValueError("Provide at least one (group_a, group_b) pair.")
+    exact = isinstance(n_perm, str)
+    if exact and n_perm != "exact":
+        raise ValueError("n_perm must be a non-negative integer or 'exact'.")
+    if not exact and (int(n_perm) != n_perm or n_perm < 0):
+        raise ValueError("n_perm must be a non-negative integer or 'exact'.")
     names = [g for pair in pairs for g in pair]
     X, index = _prepare(adata, groups, names, layer, features)
     rng = np.random.default_rng(random_state)
@@ -490,42 +578,63 @@ def group_separation(
         d = X[idx_a].mean(axis=0) - X[idx_b].mean(axis=0)
         return float(d @ d)
 
-    rows, observed_total, nulls = [], 0.0, []
+    rows, observed_total, nulls = [], 0.0, {}
     for a, b in pairs:
         ia, ib = index[a], index[b]
         _, noise = _moments(X, {a: ia, b: ib})
         raw = distance_sq(ia, ib)
         pool = np.concatenate([ia, ib])
-        null = []
-        for _ in range(int(n_perm)):
-            perm = rng.permutation(pool)
-            null.append(distance_sq(perm[: len(ia)], perm[len(ia):]))
-        null = np.asarray(null)
-        nulls.append(null)
+        if exact:
+            null = _split_distances(X[pool], len(ia))
+            p_value = float(np.mean(_at_least(null, raw)))
+        elif n_perm:
+            null = np.empty(int(n_perm))
+            for k in range(int(n_perm)):
+                perm = rng.permutation(pool)
+                null[k] = distance_sq(perm[: len(ia)], perm[len(ia):])
+            p_value = float((1 + np.sum(_at_least(null, raw))) / (1 + len(null)))
+        else:
+            null, p_value = np.empty(0), np.nan
+        label = f"{a} vs {b}"
+        nulls[label] = null
         observed_total += raw
         others = [(c, d) for c, d in pairs if (c, d) != (a, b)]
         transfer = [
             _nearest_centroid_accuracy(X, index[c], index[d], ia, ib) for c, d in others
         ]
+        debiased = (raw - noise[a] - noise[b]) / F
         rows.append({
-            "pair": f"{a} vs {b}", "n_a": len(ia), "n_b": len(ib), "n_features": F,
-            "distance_sq_per_feature": (raw - noise[a] - noise[b]) / F,
+            "pair": label, "n_a": len(ia), "n_b": len(ib), "n_features": F,
+            "distance_sq_per_feature": debiased,
+            "effect_size": float(np.sqrt(max(debiased, 0.0))),
             "snr": (raw - noise[a] - noise[b]) / (noise[a] + noise[b]),
-            "p_value": float((1 + np.sum(null >= raw)) / (1 + len(null))),
+            "p_value": p_value, "n_splits": len(null),
             "loo_accuracy": _nearest_centroid_accuracy(X, ia, ib, ia, ib, leave_one_out=True),
             "transfer_accuracy": float(np.mean(transfer)) if transfer else np.nan,
         })
+    combined_method = None
     if len(pairs) > 1:
-        combined = np.sum(nulls, axis=0)
+        series = list(nulls.values())
+        if exact:
+            p_combined, combined_method = _sum_tail_probability(series, observed_total, rng=rng)
+        elif n_perm:
+            combined = np.sum(series, axis=0)
+            p_combined = float((1 + np.sum(_at_least(combined, observed_total))) / (1 + len(combined)))
+            combined_method = "random relabelings"
+        else:
+            p_combined = np.nan
+        mean_debiased = float(np.mean([r["distance_sq_per_feature"] for r in rows]))
         rows.append({
             "pair": "combined", "n_a": sum(r["n_a"] for r in rows), "n_b": sum(r["n_b"] for r in rows),
-            "n_features": F,
-            "distance_sq_per_feature": float(np.mean([r["distance_sq_per_feature"] for r in rows])),
-            "snr": np.nan,
-            "p_value": float((1 + np.sum(combined >= observed_total)) / (1 + len(combined))),
+            "n_features": F, "distance_sq_per_feature": mean_debiased,
+            "effect_size": float(np.sqrt(max(mean_debiased, 0.0))),
+            "snr": np.nan, "p_value": p_combined, "n_splits": np.nan,
             "loo_accuracy": np.nan, "transfer_accuracy": np.nan,
         })
-    return pd.DataFrame(rows)
+    table = pd.DataFrame(rows)
+    if combined_method is not None:
+        table.attrs["combined_p_method"] = combined_method
+    return (table, nulls) if return_null else table
 
 
 def feature_contrasts(
@@ -539,10 +648,13 @@ def feature_contrasts(
 ) -> pd.DataFrame:
     """Per-feature t-tests for named contrasts ``name: (a, b)`` (b - a).
 
-    Returns a long table with ``difference`` (layer units), its
-    ``standard_error``, ``cohen_d`` (pooled within-pair SD), ``t``,
-    ``p_value`` and Benjamini-Hochberg ``q_value`` computed within each
-    contrast. ``variance`` sets the standard error:
+    Returns a long table with the group means ``mean_a`` and ``mean_b``,
+    ``difference`` (layer units), its ``standard_error`` and degrees of
+    freedom ``df`` (for confidence intervals: difference ± t(0.975, df) ×
+    standard_error), ``cohen_d`` (pooled within-pair SD), ``t``, ``p_value``
+    and Benjamini-Hochberg ``q_value`` computed within each contrast. Run it on
+    a raw layer to get percent changes, 100 × difference / mean_a.
+    ``variance`` sets the standard error:
 
     - ``"welch"``: sqrt(var_a/n_a + var_b/n_b) from the two groups (Welch test);
     - ``"pooled"``: one variance per feature pooled over every group named in
@@ -578,13 +690,17 @@ def feature_contrasts(
             se = np.sqrt(s2 * (1.0 / na + 1.0 / nb))
             t = np.divide(diff, se, out=np.full_like(diff, np.nan), where=se > 0)
             p = 2.0 * stats.t.sf(np.abs(t), df_pooled)
+            df = np.full_like(diff, float(df_pooled))
         else:
             se = np.sqrt(va / na + vb / nb)
             t, p = stats.ttest_ind(xb, xa, axis=0, equal_var=False)
+            denominator = (va / na) ** 2 / (na - 1) + (vb / nb) ** 2 / (nb - 1)
+            df = np.divide(se**4, denominator, out=np.full_like(diff, np.nan), where=denominator > 0)
         p = np.where(np.isfinite(p), p, 1.0)
         tables.append(pd.DataFrame({
             "contrast": name, "feature": feature_names, "group_a": a, "group_b": b,
-            "difference": diff, "standard_error": se,
+            "mean_a": xa.mean(axis=0), "mean_b": xb.mean(axis=0),
+            "difference": diff, "standard_error": se, "df": df,
             "cohen_d": np.divide(diff, pooled, out=np.full_like(diff, np.nan), where=pooled > 0),
             "t": t, "p_value": p, "q_value": bh_fdr(p),
         }))
